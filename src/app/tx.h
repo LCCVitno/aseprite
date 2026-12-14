@@ -1,5 +1,5 @@
 // Aseprite
-// Copyright (C) 2019-2024  Igara Studio S.A.
+// Copyright (C) 2019-present  Igara Studio S.A.
 // Copyright (C) 2018  David Capello
 //
 // This program is distributed under the terms of
@@ -18,6 +18,10 @@
 #include "doc/sprite.h"
 
 #include <stdexcept>
+
+namespace view {
+class Range;
+}
 
 namespace app {
 
@@ -105,12 +109,14 @@ public:
       m_transaction->commit();
   }
 
-  void setNewDocRange(const DocRange& range) { m_transaction->setNewDocRange(range); }
+  void setNewDocRange(const view::Range& range) { m_transaction->setNewDocRange(range); }
 
   void rollbackAndStartAgain() { m_transaction->rollbackAndStartAgain(); }
 
   // If the command cannot be executed, it will be deleted anyway.
   void operator()(Cmd* cmd) { m_transaction->execute(cmd); }
+
+  bool isOwner() const { return m_owner; }
 
   operator Transaction&() { return *m_transaction; }
 

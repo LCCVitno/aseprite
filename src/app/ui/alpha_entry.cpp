@@ -1,8 +1,8 @@
-// Aseprite UI Library
+// Aseprite
 // Copyright (C) 2024  Igara Studio S.A.
 //
-// This file is released under the terms of the MIT license.
-// Read LICENSE.txt for more information.
+// This program is distributed under the terms of
+// the End-User License Agreement for Aseprite.
 
 #ifdef HAVE_CONFIG_H
   #include "config.h"
@@ -13,7 +13,6 @@
 #include "base/scoped_value.h"
 #include "gfx/rect.h"
 #include "gfx/region.h"
-#include "os/font.h"
 #include "ui/fit_bounds.h"
 #include "ui/manager.h"
 #include "ui/message.h"

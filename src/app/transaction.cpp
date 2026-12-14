@@ -88,6 +88,8 @@ void Transaction::commit()
   ASSERT(m_cmds);
   TX_TRACE("TX: Commit <%s>\n", m_cmds->label().c_str());
 
+  m_doc->notifyBeforeCommitTransaction();
+
   m_cmds->updateSpritePositionAfter();
   const SpritePosition sprPos = m_cmds->spritePositionAfterExecute();
 
@@ -111,7 +113,7 @@ void Transaction::commit()
     else
       set_current_palette(nullptr, false);
 
-    if (m_ctx->isUIAvailable())
+    if (m_ctx && m_ctx->isUIAvailable())
       ui::Manager::getDefault()->invalidate();
   }
 }

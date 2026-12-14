@@ -1,5 +1,5 @@
 // Aseprite
-// Copyright (C) 2018-2024  Igara Studio S.A.
+// Copyright (C) 2018-present  Igara Studio S.A.
 // Copyright (C) 2001-2018  David Capello
 //
 // This program is distributed under the terms of
@@ -499,6 +499,11 @@ FileOp* FileOp::createLoadDocumentOperation(Context* context,
       fop->m_dataFilename = dataFilename;
   }
 
+  // Avoid creating a background layer?
+  if (flags & FILE_LOAD_AVOID_BACKGROUND_LAYER) {
+    fop->m_avoidBackgroundLayer = true;
+  }
+
 done:;
   return fop.release();
 }
@@ -659,14 +664,19 @@ FileOp* FileOp::createSaveDocumentOperation(const Context* context,
       // If the error is fatal, we cannot ignore a no-op, we always
       // show the alert dialog.
       if (fatal) {
-        ui::Alert::show(Strings::alerts_file_format_doesnt_support_error(format->name(), warnings));
+        ui::Alert::show(
+          Strings::alerts_file_format_doesnt_support_error(format->name(),
+                                                           base::get_file_extension(filename),
+                                                           warnings));
         ret = 1;
       }
       else {
         ret = OptionalAlert::show(
           Preferences::instance().saveFile.showFileFormatDoesntSupportAlert,
           1, // Yes is the default option when the alert dialog is disabled
-          Strings::alerts_file_format_doesnt_support_warning(format->name(), warnings));
+          Strings::alerts_file_format_doesnt_support_warning(format->name(),
+                                                             base::get_file_extension(filename),
+                                                             warnings));
       }
 
       // Operation can't be done (by fatal error) or the user cancel
@@ -879,8 +889,9 @@ void FileOp::operate(IFileOpProgress* progress)
 
       // Final setup
       if (m_document) {
-        // Configure the layer as the 'Background'
-        if (!m_seq.has_alpha)
+        // Configure the layer as the 'Background'. Only if background layers
+        // are welcome.
+        if (!m_seq.has_alpha && !m_avoidBackgroundLayer)
           m_seq.layer->configureAsBackground();
 
         // Set the final canvas size (as the bigger loaded
@@ -889,10 +900,6 @@ void FileOp::operate(IFileOpProgress* progress)
 
         // Set the frames range
         m_document->sprite()->setTotalFrames(frame);
-
-        // Sets special options from the specific format (e.g. BMP
-        // file can contain the number of bits per pixel).
-        m_document->setFormatOptions(m_formatOptions);
       }
     }
     // Direct load from one file.
@@ -901,6 +908,12 @@ void FileOp::operate(IFileOpProgress* progress)
       if (!m_format->load(this)) {
         setError("Error loading sprite from file \"%s\"\n", m_filename.c_str());
       }
+    }
+
+    if (m_document) {
+      // Sets special options from the specific format (e.g. BMP
+      // file can contain the number of bits per pixel).
+      m_document->setFormatOptions(m_formatOptions);
     }
 
     // Load special data from .aseprite-data file
@@ -1060,6 +1073,12 @@ void FileOp::createDocument(Sprite* spr)
   m_document = new Doc(spr);
 }
 
+void FileOp::setDocument(Doc* doc)
+{
+  ASSERT(m_document == NULL);
+  m_document = doc;
+}
+
 void FileOp::postLoad()
 {
   if (m_document == NULL)
@@ -1082,20 +1101,26 @@ void FileOp::postLoad()
   }
 
   Sprite* sprite = m_document->sprite();
-  if (sprite) {
-    // Creates a suitable palette for RGB images
-    if (m_createPaletteFromRgba && sprite->pixelFormat() == IMAGE_RGB &&
-        sprite->getPalettes().size() <= 1 && sprite->palette(frame_t(0))->isBlack()) {
-      std::shared_ptr<Palette> palette(
-        render::create_palette_from_sprite(sprite,
-                                           frame_t(0),
-                                           sprite->lastFrame(),
-                                           true,
-                                           nullptr,
-                                           nullptr,
-                                           m_config.newBlend,
-                                           m_config.rgbMapAlgorithm));
+  if (sprite && m_createPaletteFromRgba && sprite->getPalettes().size() <= 1 &&
+      sprite->palette(frame_t(0))->isBlack()) {
+    std::shared_ptr<Palette> palette;
 
+    switch (sprite->pixelFormat()) {
+      // Creates a suitable palette for RGB images
+      case IMAGE_RGB:
+        palette.reset(render::create_palette_from_sprite(sprite,
+                                                         frame_t(0),
+                                                         sprite->lastFrame(),
+                                                         true,
+                                                         nullptr,
+                                                         nullptr,
+                                                         m_config.newBlend,
+                                                         m_config.rgbMapAlgorithm));
+        break;
+      // Set grayscale palette
+      case IMAGE_GRAYSCALE: palette.reset(Palette::createGrayscale()); break;
+    }
+    if (palette) {
       sprite->resetPalettes();
       sprite->setPalette(palette.get(), false);
     }
@@ -1440,6 +1465,7 @@ FileOp::FileOp(FileOpType type, Context* context, const FileOpConfig* config)
   , m_oneframe(false)
   , m_createPaletteFromRgba(false)
   , m_ignoreEmpty(false)
+  , m_avoidBackgroundLayer(false)
   , m_embeddedColorProfile(false)
   , m_embeddedGridBounds(false)
 {

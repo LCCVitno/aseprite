@@ -1,5 +1,5 @@
 // Aseprite
-// Copyright (C) 2019-2024  Igara Studio S.A.
+// Copyright (C) 2019-present  Igara Studio S.A.
 // Copyright (C) 2001-2018  David Capello
 //
 // This program is distributed under the terms of
@@ -28,6 +28,7 @@
 #include "app/ui/editor/editor.h"
 #include "app/ui/editor/tool_loop_impl.h"
 #include "app/ui_context.h"
+#include "app/util/shader_helpers.h"
 #include "app/util/wrap_value.h"
 #include "base/debug.h"
 #include "base/scoped_value.h"
@@ -35,14 +36,16 @@
 #include "doc/blend_internals.h"
 #include "doc/brush.h"
 #include "doc/cel.h"
-#include "doc/image_impl.h"
+#include "doc/image.h"
 #include "doc/layer.h"
 #include "doc/primitives.h"
 #include "os/surface.h"
 #include "os/system.h"
 #include "os/window.h"
 #include "render/render.h"
+#include "ui/layer.h"
 #include "ui/manager.h"
+#include "ui/scale.h"
 #include "ui/system.h"
 
 #include <array>
@@ -84,6 +87,19 @@ static int g_cacheCursorScale = 0;
 static std::array<os::CursorRef, 3> g_solidCursors;
 static gfx::Color g_solidCursorColor = gfx::ColorNone;
 
+// Shader used as a blender for the UILayer to draw the Eraser or
+// selection cursors. Based on color_utils::blackandwhite_neg()
+// function.
+static const char* kNegativeBlackAndWhiteShaderCode = R"(
+half4 main(half4 src, half4 dst) {
+ if (src.a > 0) {
+  return ((dst.r*0.30 + dst.g*0.59 + dst.b*0.11) < 0.5*dst.a) ?
+    half4(1): half4(0, 0, 0, 1);
+ }
+ return dst;
+}
+)";
+
 // static
 void BrushPreview::destroyInternals()
 {
@@ -97,6 +113,13 @@ BrushPreview::BrushPreview(Editor* editor) : m_editor(editor)
 
 BrushPreview::~BrushPreview()
 {
+  if (m_onScreen) {
+    // Called mainly to remove the UILayer from the Display. If we
+    // don't explicitly call Display::removeLayer(), the m_uiLayer
+    // instance will be referenced by the Display until it's destroyed
+    // (keeping the UILayer alive and visible for the whole program).
+    hide();
+  }
 }
 
 BrushRef BrushPreview::getCurrentBrush()
@@ -133,8 +156,9 @@ void BrushPreview::show(const gfx::Point& screenPos)
 
   Doc* document = m_editor->document();
   Sprite* sprite = m_editor->sprite();
-  Site site = m_editor->getSite();
+  const Site site = m_editor->getSite();
   Layer* layer = (m_editor->layer() && m_editor->layer()->isImage() ? m_editor->layer() : nullptr);
+  const doc::Grid grid = site.grid();
   ASSERT(sprite);
 
   // Get drawable region
@@ -156,10 +180,13 @@ void BrushPreview::show(const gfx::Point& screenPos)
   // Get current tilemap mode
   const TilemapMode tilemapMode = site.tilemapMode();
 
-  gfx::Rect origBrushBounds = ((isFloodfill && brush->type() != BrushType::kImageBrushType) ||
-                                   tilemapMode == TilemapMode::Tiles ?
-                                 gfx::Rect(0, 0, 1, 1) :
-                                 brush->bounds());
+  gfx::Rect origBrushBounds;
+  if (isFloodfill && brush->type() != BrushType::kImageBrushType)
+    origBrushBounds = gfx::Rect(0, 0, 1, 1);
+  else if (tilemapMode == TilemapMode::Tiles)
+    origBrushBounds = gfx::Rect(grid.tileSize());
+  else
+    origBrushBounds = brush->bounds();
   gfx::Rect brushBounds = origBrushBounds;
 
   // Cursor in the screen (view)
@@ -168,9 +195,11 @@ void BrushPreview::show(const gfx::Point& screenPos)
   // Get cursor position in the editor
   gfx::Point spritePos = m_editor->screenToEditor(screenPos);
   if (pref.cursor.snapToGrid() && m_editor->docPref().grid.snap()) {
-    spritePos =
-      snap_to_grid(m_editor->docPref().grid.bounds(), spritePos, PreferSnapTo::ClosestGridVertex) +
-      gfx::Point(brushBounds.w / 2, brushBounds.h / 2);
+    gfx::Point brushCenter(brushBounds.w / 2, brushBounds.h / 2);
+    spritePos = snap_to_grid(m_editor->docPref().grid.bounds(),
+                             spritePos - brushCenter,
+                             PreferSnapTo::ClosestGridVertex) +
+                brushCenter;
   }
 
   // Get the current tool
@@ -198,16 +227,20 @@ void BrushPreview::show(const gfx::Point& screenPos)
   if (ink->isSelection() || ink->isSlice()) {
     m_type = SELECTION_CROSSHAIR;
   }
-  else if ((tilemapMode == TilemapMode::Pixels) &&
-           (brush->type() == kImageBrushType ||
-            ((isFloodfill ? 1 : brush->size()) > (1.0 / m_editor->zoom().scale()))) &&
-           ( // Use cursor bounds for inks that are effects (eraser, blur, etc.)
-             (ink->isEffect()) ||
-             // or when the brush color is transparent and we are not in the background layer
-             (!ink->isShading() && (layer && layer->isTransparent()) &&
-              ((sprite->pixelFormat() == IMAGE_INDEXED && brush_color == mask_index) ||
-               (sprite->pixelFormat() == IMAGE_RGB && rgba_geta(brush_color) == 0) ||
-               (sprite->pixelFormat() == IMAGE_GRAYSCALE && graya_geta(brush_color) == 0))))) {
+  else if (((tilemapMode == TilemapMode::Pixels) &&
+            (brush->type() == kImageBrushType ||
+             ((isFloodfill ? 1 : brush->size()) > (1.0 / m_editor->zoom().scale()))) &&
+            ( // Use cursor bounds for inks that are effects (eraser, blur, etc.)
+              (ink->isEffect()) ||
+              // or when the brush color is transparent and we are not in the background layer
+              (!ink->isShading() && (layer && layer->isTransparent()) &&
+               ((sprite->pixelFormat() == IMAGE_INDEXED && brush_color == mask_index) ||
+                (sprite->pixelFormat() == IMAGE_RGB && rgba_geta(brush_color) == 0) ||
+                (sprite->pixelFormat() == IMAGE_GRAYSCALE && graya_geta(brush_color) == 0))))) ||
+           // Painting with tile 0 or Eraser tool in Tiles mode should show tile boundaries
+           ((tilemapMode == TilemapMode::Tiles) &&
+            ((ink->isPaint() && Preferences::instance().colorBar.fgTile() == 0) ||
+             ink->isEffect()))) {
     m_type = BRUSH_BOUNDARIES;
   }
   else {
@@ -217,7 +250,9 @@ void BrushPreview::show(const gfx::Point& screenPos)
   bool showPreview = false;
   bool showPreviewWithEdges = false;
   bool cancelEdges = false;
-  auto brushPreview = pref.cursor.brushPreview();
+
+  auto brushPreview = (tilemapMode == TilemapMode::Tiles ? pref.cursor.tilePreview() :
+                                                           pref.cursor.brushPreview());
   if (!m_editor->docPref().show.brushPreview())
     brushPreview = app::gen::BrushPreview::NONE;
 
@@ -274,11 +309,14 @@ void BrushPreview::show(const gfx::Point& screenPos)
       m_type &= ~BRUSH_BOUNDARIES;
   }
   if (m_type & BRUSH_BOUNDARIES)
-    generateBoundaries(site, spritePos);
+    createBoundaries(site, spritePos);
 
   // Draw pixel/brush preview
   if (showPreview) {
     brushBounds.offset(spritePos);
+    if (tilemapMode == TilemapMode::Tiles)
+      brushBounds.setOrigin(grid.tileToCanvas(grid.canvasToTile(brushBounds.origin())));
+
     gfx::Rect extraCelBoundsInCanvas = brushBounds;
 
     // Tiled mode might require a bigger extra cel (to show the tiled)
@@ -306,7 +344,6 @@ void BrushPreview::show(const gfx::Point& screenPos)
     gfx::Rect extraCelBounds;
     if (tilemapMode == TilemapMode::Tiles) {
       ASSERT(layer->isTilemap());
-      doc::Grid grid = site.grid();
       extraCelBounds = grid.canvasToTile(extraCelBoundsInCanvas);
       extraCelBoundsInCanvas = grid.tileToCanvas(extraCelBounds);
     }
@@ -393,25 +430,103 @@ void BrushPreview::show(const gfx::Point& screenPos)
 
   // Save area and draw the cursor
   if (!(m_type & NATIVE_CROSSHAIR) || (m_type & BRUSH_BOUNDARIES)) {
-    ui::ScreenGraphics g(m_editor->display());
-    ui::SetClip clip(&g);
+    ui::Display* display = m_editor->display();
     gfx::Color uiCursorColor = color_utils::color_for_ui(appCursorColor);
 
     if (!(m_type & NATIVE_CROSSHAIR)) {
+      // We use the Display back layer to get pixels in createCrosshairCursor().
+      ui::Graphics g(display);
       createCrosshairCursor(&g, uiCursorColor);
     }
 
-    forEachBrushPixel(&g, spritePos, uiCursorColor, &BrushPreview::savePixelDelegate);
-    forEachBrushPixel(&g, spritePos, uiCursorColor, &BrushPreview::drawPixelDelegate);
-    m_withModifiedPixels = true;
+    // Create (or re-use) the UILayer
+    if ((m_type & SELECTION_CROSSHAIR) || (m_type & BRUSH_BOUNDARIES)) {
+      bool cached = createUILayer(brushBounds);
+      const render::Projection& proj = m_editor->projection();
+
+      if (m_uiLayer->surface()) {
+        gfx::Rect layerBounds = m_uiLayer->surface()->bounds();
+
+        if (m_type & SELECTION_CROSSHAIR) {
+          layerBounds.setOrigin(m_editor->editorToScreen(spritePos) -
+                                gfx::Point(layerBounds.size() / 2) +
+                                gfx::Point(proj.applyX(1) / 2, proj.applyY(1) / 2));
+        }
+        else if (m_type & BRUSH_BOUNDARIES) {
+          if (tilemapMode == TilemapMode::Tiles) {
+            layerBounds.setOrigin(
+              m_editor->editorToScreen(grid.tileToCanvas(grid.canvasToTile(spritePos))));
+          }
+          else {
+            layerBounds.setOrigin(m_editor->editorToScreen(spritePos) -
+                                  gfx::Point(layerBounds.w / 2 - proj.applyX(layerBounds.w % 2),
+                                             layerBounds.h / 2 - proj.applyY(layerBounds.h % 2)));
+          }
+        }
+
+        m_uiLayer->setPosition(layerBounds.origin());
+        m_uiLayer->setClipRegion(m_clippingRegion);
+      }
+
+      display->addLayer(m_uiLayer);
+      m_layerAdded = true;
+
+      // Check if the cached brush painted in the m_uiLayer is still valid
+      if (m_cachedType != m_type || m_cachedBrushGen != m_brushGen) {
+        cached = false;
+      }
+
+      // Here we re-use the cached surface
+      if (!cached && m_uiLayer->surface()) {
+        m_uiLayer->surface()->clear();
+
+        gfx::Rect layerBounds = m_uiLayer->surface()->bounds();
+        ui::Graphics g(m_uiLayer->surface());
+
+        os::Paint paint;
+        paint.style(os::Paint::Stroke);
+        if (m_blackAndWhiteNegative)
+          paint.color(gfx::rgba(255, 255, 255, 255));
+        else
+          paint.color(uiCursorColor);
+
+        if (m_type & SELECTION_CROSSHAIR) {
+          const int uiScale = uiScaleForCursor();
+          gfx::Point pos(3 * uiScale, 3 * uiScale);
+          strokeSelectionCrossPixels(&g, pos, paint, 1, uiScale);
+        }
+        else if (m_type & BRUSH_BOUNDARIES) {
+          gfx::Point pos;
+          if (tilemapMode == TilemapMode::Pixels) {
+            pos = gfx::Point(layerBounds.w / 2 - proj.applyX(layerBounds.w % 2),
+                             layerBounds.h / 2 - proj.applyY(layerBounds.h % 2));
+          }
+          strokeBrushBoundaries(&g, pos, paint);
+        }
+
+#if LAF_SKIA
+        if (m_blackAndWhiteNegative) {
+          static sk_sp<SkBlender> blender;
+          if (!blender) {
+            SkRuntimeBlendBuilder builder(make_blender(kNegativeBlackAndWhiteShaderCode));
+            blender = builder.makeBlender();
+          }
+          m_uiLayer->paint().skPaint().setBlender(blender);
+        }
+        else {
+          m_uiLayer->paint().skPaint().setBlender(nullptr);
+        }
+#endif // LAF_SKIA
+
+        m_cachedType = m_type;
+        m_cachedBrushGen = m_brushGen;
+      }
+    }
   }
 
   // Cursor in the editor (model)
   m_onScreen = true;
   m_editorPosition = spritePos;
-
-  // Save the clipping-region to know where to clean the pixels
-  m_oldClippingRegion = m_clippingRegion;
 
   if (m_type & NATIVE_CROSSHAIR)
     ui::set_mouse_cursor(ui::kCrosshairCursor);
@@ -436,17 +551,12 @@ void BrushPreview::hide()
   // if (m_cursor)
   //  m_editor->display()->nativeWindow()->setCursor(os::NativeCursor::Hidden);
 
-  // Get drawable region
-  m_editor->getDrawableRegion(m_clippingRegion, ui::Widget::kCutTopWindows);
+  if (m_layerAdded) {
+    ui::Display* display = m_editor->display();
 
-  // Remove the invalidated region in the editor.
-  m_clippingRegion.createSubtraction(m_clippingRegion, m_editor->getUpdateRegion());
-
-  if (m_withModifiedPixels) {
-    // Restore pixels
-    ui::ScreenGraphics g(m_editor->display());
-    ui::SetClip clip(&g);
-    forEachBrushPixel(&g, m_editorPosition, gfx::ColorNone, &BrushPreview::clearPixelDelegate);
+    // Remove the UI layer to hide the brush preview
+    display->removeLayer(m_uiLayer);
+    m_layerAdded = false;
   }
 
   // Clean pixel/brush preview
@@ -466,9 +576,7 @@ void BrushPreview::hide()
   }
 
   m_onScreen = false;
-
   m_clippingRegion.clear();
-  m_oldClippingRegion.clear();
 }
 
 void BrushPreview::discardBrushPreview()
@@ -495,30 +603,50 @@ void BrushPreview::invalidateRegion(const gfx::Region& region)
   m_clippingRegion.createSubtraction(m_clippingRegion, region);
 }
 
-void BrushPreview::calculateTileBoundariesOrigin(const doc::Grid& grid, const gfx::Point& spritePos)
+bool BrushPreview::createUILayer(const gfx::Rect& brushBounds)
 {
-  m_brushBoundaries.offset(-m_brushBoundaries.begin()[0].bounds().x,
-                           -m_brushBoundaries.begin()[0].bounds().y);
-  gfx::Point canvasPos = grid.tileToCanvas(grid.canvasToTile(spritePos));
-  m_brushBoundaries.offset(canvasPos.x - spritePos.x, canvasPos.y - spritePos.y);
+  if (!m_uiLayer)
+    m_uiLayer = ui::UILayer::Make();
+
+  gfx::Size sizeHint(0, 0);
+  const render::Projection& proj = m_editor->projection();
+
+  if (m_type & SELECTION_CROSSHAIR) {
+    const int uiScale = uiScaleForCursor();
+    gfx::Size pixelSize(uiScale * 6 + std::max(uiScale, proj.applyX(1)),
+                        uiScale * 6 + std::max(uiScale, proj.applyY(1)));
+    sizeHint = pixelSize;
+  }
+  else if (m_type & BRUSH_BOUNDARIES) {
+    gfx::Size brushSize(proj.applyX(brushBounds.w + 2), proj.applyY(brushBounds.h + 2));
+    sizeHint = brushSize;
+  }
+
+  if (sizeHint.w == 0 || sizeHint.h == 0)
+    return false;
+
+  os::SurfaceRef surface = m_uiLayer->surface();
+  if (!surface || surface->width() != sizeHint.w || surface->height() != sizeHint.h) {
+    surface = os::System::instance()->makeRgbaSurface(sizeHint.w, sizeHint.h);
+    m_uiLayer->setSurface(surface);
+  }
+  else
+    return true; // We can use the cached UILayer
+
+  return false;
 }
 
-void BrushPreview::generateBoundaries(const Site& site, const gfx::Point& spritePos)
+void BrushPreview::createBoundaries(const Site& site, const gfx::Point& spritePos)
 {
   BrushRef brush = getCurrentBrush();
   Layer* currentLayer = site.layer();
   TilemapMode tilemapMode = site.tilemapMode();
 
-  if (tilemapMode == TilemapMode::Pixels && tilemapMode == m_lastTilemapMode &&
-      !m_brushBoundaries.isEmpty() && m_brushGen == brush->gen()) {
-    return;
-  }
-  else if (tilemapMode == TilemapMode::Tiles && tilemapMode == m_lastTilemapMode &&
-           m_lastLayer == currentLayer) {
-    // When tilemapMode is 'Tiles' is needed an offset
-    // re-calculation of the brush boundaries, even
-    // if it's no need to update the mask.
-    calculateTileBoundariesOrigin(site.grid(), spritePos);
+  // Re-use current boundaries if they are still valid.
+  if ((tilemapMode == TilemapMode::Pixels ||
+       (tilemapMode == TilemapMode::Tiles && m_lastLayer == currentLayer)) &&
+      tilemapMode == m_lastTilemapMode && !m_brushBoundaries.isEmpty() &&
+      m_brushGen == brush->gen()) {
     return;
   }
 
@@ -548,8 +676,6 @@ void BrushPreview::generateBoundaries(const Site& site, const gfx::Point& sprite
     if (!isOnePixel)
       m_brushBoundaries.offset(-brush->center().x, -brush->center().y);
   }
-  else
-    calculateTileBoundariesOrigin(site.grid(), spritePos);
 
   if (deleteMask)
     delete mask;
@@ -559,12 +685,14 @@ void BrushPreview::createCrosshairCursor(ui::Graphics* g, const gfx::Color curso
 {
   ASSERT(!(m_type & NATIVE_CROSSHAIR));
 
+  const int uiScale = uiScaleForCursor();
+
   gfx::Rect cursorBounds;
   gfx::Point cursorCenter;
 
   // Depending on the editor zoom, maybe we need subpixel movement (a
   // little dot inside the active pixel)
-  const bool requireLittleCenterDot = (m_editor->zoom().scale() >= 4.0);
+  const bool requireLittleCenterDot = (m_editor->zoom().scale() >= 4.0 * uiScale);
 
   if (m_type & CROSSHAIR) {
     // Regular crosshair of 7x7
@@ -584,7 +712,7 @@ void BrushPreview::createCrosshairCursor(ui::Graphics* g, const gfx::Color curso
   }
 
   os::Window* window = m_editor->display()->nativeWindow();
-  const int scale = window->scale();
+  const int scale = window->scale() * uiScale;
   os::CursorRef cursor = nullptr;
 
   // Invalidate the entire cache if the scale has changed
@@ -603,7 +731,8 @@ void BrushPreview::createCrosshairCursor(ui::Graphics* g, const gfx::Color curso
       for (int v = 0; v < 7; v++) {
         for (int u = 0; u < 7; u++) {
           if (g_crosshair_pattern[v * 7 + u]) {
-            color_t c = g->getPixel(m_screenPosition.x - 3 + u, m_screenPosition.y - 3 + v);
+            color_t c = g->getPixel(m_screenPosition.x + uiScale * (u - 3),
+                                    m_screenPosition.y + uiScale * (v - 3));
             c = color_utils::blackandwhite_neg(c);
             if (rgba_getr(c) == 255) { // White
               k |= (1 << bit);
@@ -635,8 +764,8 @@ void BrushPreview::createCrosshairCursor(ui::Graphics* g, const gfx::Color curso
     else {
       const gfx::Color black = gfx::rgba(0, 0, 0);
       const gfx::Color white = gfx::rgba(255, 255, 255);
-      os::SurfaceRef cursorSurface = os::instance()->makeRgbaSurface(cursorBounds.w,
-                                                                     cursorBounds.h);
+      os::SurfaceRef cursorSurface = os::System::instance()->makeRgbaSurface(cursorBounds.w,
+                                                                             cursorBounds.h);
       cursorSurface->clear();
       int bit = 0;
       if (m_type & CROSSHAIR) {
@@ -665,7 +794,7 @@ void BrushPreview::createCrosshairCursor(ui::Graphics* g, const gfx::Color curso
       }
 
       cursor = g_bwCursors[k] =
-        os::instance()->makeCursor(cursorSurface.get(), cursorCenter, scale);
+        os::System::instance()->makeCursor(cursorSurface.get(), cursorCenter, scale);
     }
   }
   // Cursor with solid color (easiest case, we don't have to check the
@@ -690,8 +819,8 @@ void BrushPreview::createCrosshairCursor(ui::Graphics* g, const gfx::Color curso
       cursor = g_solidCursors[k];
     }
     else {
-      os::SurfaceRef cursorSurface = os::instance()->makeRgbaSurface(cursorBounds.w,
-                                                                     cursorBounds.h);
+      os::SurfaceRef cursorSurface = os::System::instance()->makeRgbaSurface(cursorBounds.w,
+                                                                             cursorBounds.h);
       cursorSurface->clear();
       if (m_type & CROSSHAIR) {
         for (int v = 0; v < 7; v++)
@@ -703,7 +832,7 @@ void BrushPreview::createCrosshairCursor(ui::Graphics* g, const gfx::Color curso
         cursorSurface->putPixel(cursorColor, cursorBounds.w / 2, cursorBounds.h / 2);
 
       cursor = g_solidCursors[k] =
-        os::instance()->makeCursor(cursorSurface.get(), cursorCenter, scale);
+        os::System::instance()->makeCursor(cursorSurface.get(), cursorCenter, scale);
     }
   }
 
@@ -714,138 +843,65 @@ void BrushPreview::createCrosshairCursor(ui::Graphics* g, const gfx::Color curso
   }
 }
 
-void BrushPreview::forEachBrushPixel(ui::Graphics* g,
-                                     const gfx::Point& spritePos,
-                                     gfx::Color color,
-                                     PixelDelegate pixelDelegate)
+// Thick crosshair used for selection tools
+void BrushPreview::strokeSelectionCrossPixels(ui::Graphics* g,
+                                              gfx::Point pos,
+                                              const ui::Paint& paint,
+                                              const int thickness,
+                                              const int uiScale)
 {
-  m_savedPixelsIterator = 0;
-
-  if (m_type & SELECTION_CROSSHAIR)
-    traceSelectionCrossPixels(g, spritePos, color, 1, pixelDelegate);
-
-  if (m_type & BRUSH_BOUNDARIES)
-    traceBrushBoundaries(g, spritePos, color, pixelDelegate);
-
-  m_savedPixelsLimit = m_savedPixelsIterator;
-}
-
-// Old thick cross (used for selection tools)
-void BrushPreview::traceSelectionCrossPixels(ui::Graphics* g,
-                                             const gfx::Point& pt,
-                                             gfx::Color color,
-                                             int thickness,
-                                             PixelDelegate pixelDelegate)
-{
-  static int cross[6 * 6] = {
-    0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0,
-  };
-  gfx::Point out, outpt = m_editor->editorToScreen(pt);
   const render::Projection& proj = m_editor->projection();
-  gfx::Size size(proj.applyX(thickness / 2), proj.applyY(thickness / 2));
-  gfx::Size size2(proj.applyX(thickness), proj.applyY(thickness));
-  if (size2.w == 0)
-    size2.w = 1;
-  if (size2.h == 0)
-    size2.h = 1;
+  gfx::Size size(std::max(uiScale, proj.applyX(thickness)),
+                 std::max(uiScale, proj.applyY(thickness)));
+  if (size.w == 0)
+    size.w = 1;
+  if (size.h == 0)
+    size.h = 1;
 
-  for (int v = 0; v < 6; v++) {
-    for (int u = 0; u < 6; u++) {
-      if (!cross[v * 6 + u])
-        continue;
+  int u0 = pos.x - 3 * uiScale;
+  int v0 = pos.y - 1 * uiScale;
+  int u1 = pos.x + size.w;
+  int v1 = pos.y + size.h;
+  for (int i = 0; i < uiScale; ++i) {
+    g->drawHLine(u0, v0 + i, 3 * uiScale, paint);
+    g->drawHLine(u1, v0 + i, 3 * uiScale, paint);
+    g->drawHLine(u0, v1 + i, 3 * uiScale, paint);
+    g->drawHLine(u1, v1 + i, 3 * uiScale, paint);
+  }
 
-      out = outpt;
-      out.x += ((u < 3) ? u - size.w - 3 : u - size.w - 3 + size2.w);
-      out.y += ((v < 3) ? v - size.h - 3 : v - size.h - 3 + size2.h);
-
-      (this->*pixelDelegate)(g, out, color);
-    }
+  u0 = pos.x - 1 * uiScale;
+  v0 = pos.y - 3 * uiScale;
+  v1 += 1 * uiScale;
+  for (int i = 0; i < uiScale; ++i) {
+    g->drawVLine(u0 + i, v0, 2 * uiScale, paint);
+    g->drawVLine(u1 + i, v0, 2 * uiScale, paint);
+    g->drawVLine(u0 + i, v1, 2 * uiScale, paint);
+    g->drawVLine(u1 + i, v1, 2 * uiScale, paint);
   }
 }
 
-// Current brush edges
-void BrushPreview::traceBrushBoundaries(ui::Graphics* g,
-                                        gfx::Point pos,
-                                        gfx::Color color,
-                                        PixelDelegate pixelDelegate)
+// Brush edges used for Eraser tool
+void BrushPreview::strokeBrushBoundaries(ui::Graphics* g, gfx::Point pos, const os::Paint& paint)
 {
-  for (const auto& seg : m_brushBoundaries) {
-    gfx::Rect bounds = seg.bounds();
-    bounds.offset(pos);
-    bounds = m_editor->editorToScreen(bounds);
+  auto& segs = m_brushBoundaries;
+  segs.createPathIfNeeeded();
 
-    if (seg.open()) {
-      if (seg.vertical())
-        --bounds.x;
-      else
-        --bounds.y;
-    }
+  const render::Projection& proj = m_editor->projection();
 
-    gfx::Point pt(bounds.x, bounds.y);
-    if (seg.vertical()) {
-      for (; pt.y < bounds.y + bounds.h; ++pt.y)
-        (this->*pixelDelegate)(g, pt, color);
-    }
-    else {
-      for (; pt.x < bounds.x + bounds.w; ++pt.x)
-        (this->*pixelDelegate)(g, pt, color);
-    }
-  }
+  gfx::Path path;
+  segs.path().transform(proj.scaleMatrix(), &path);
+
+  path.offset(pos.x, pos.y);
+
+  g->drawPath(path, paint);
 }
 
-//////////////////////////////////////////////////////////////////////
-// Pixel delegates
-
-void BrushPreview::savePixelDelegate(ui::Graphics* g, const gfx::Point& pt, gfx::Color color)
+// static
+int BrushPreview::uiScaleForCursor()
 {
-  if (m_clippingRegion.contains(pt)) {
-    color_t c = g->getPixel(pt.x, pt.y);
-
-    if (m_savedPixelsIterator < (int)m_savedPixels.size())
-      m_savedPixels[m_savedPixelsIterator] = c;
-    else
-      m_savedPixels.push_back(c);
-
-    ++m_savedPixelsIterator;
-  }
-}
-
-void BrushPreview::drawPixelDelegate(ui::Graphics* gfx, const gfx::Point& pt, gfx::Color color)
-{
-  if (m_savedPixelsIterator < (int)m_savedPixels.size() && m_clippingRegion.contains(pt)) {
-    if (m_blackAndWhiteNegative) {
-      int c = m_savedPixels[m_savedPixelsIterator];
-      int r = gfx::getr(c);
-      int g = gfx::getg(c);
-      int b = gfx::getb(c);
-
-      gfx->putPixel(color_utils::blackandwhite_neg(gfx::rgba(r, g, b)), pt.x, pt.y);
-    }
-    else {
-      gfx->putPixel(color, pt.x, pt.y);
-    }
-    ++m_savedPixelsIterator;
-  }
-}
-
-void BrushPreview::clearPixelDelegate(ui::Graphics* g, const gfx::Point& pt, gfx::Color color)
-{
-  if (m_savedPixelsIterator < (int)m_savedPixels.size()) {
-    if (m_oldClippingRegion.contains(pt)) {
-      if (m_clippingRegion.contains(pt))
-        g->putPixel(m_savedPixels[m_savedPixelsIterator], pt.x, pt.y);
-      ++m_savedPixelsIterator;
-    }
-  }
-
-#if _DEBUG
-  if (!(m_savedPixelsIterator <= m_savedPixelsLimit)) {
-    TRACE("m_savedPixelsIterator <= m_savedPixelsLimit: %d <= %d failed\n",
-          m_savedPixelsIterator,
-          m_savedPixelsLimit);
-  }
-#endif
+  const bool withUIScale = (Preferences::instance().cursor.paintingCursorType() ==
+                            gen::PaintingCursorType::CROSSHAIR_ON_SPRITE);
+  return (withUIScale ? ui::guiscale() : 1);
 }
 
 } // namespace app
