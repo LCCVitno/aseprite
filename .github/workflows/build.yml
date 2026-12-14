@@ -19,21 +19,12 @@ jobs:
       - name: Setup MSVC (cl.exe in PATH)
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Patch laf (Skia m124 needs explicit SkBlendMode include)
-        shell: bash
-        run: |
-          set -e
-          f=laf/os/skia/paint.h
-          grep -q 'include/core/SkBlendMode.h' "$f" || \
-            sed -i 's|#include "include/core/SkPaint.h"|#include "include/core/SkBlendMode.h"\n#include "include/core/SkPaint.h"|' "$f"
-          grep -n 'SkBlendMode.h' "$f"
-
-      - name: Download prebuilt Skia (m124, matches this source)
+      - name: Download prebuilt Skia (m102, matches this source)
         shell: bash
         run: |
           set -e
           curl -L --fail --retry 3 -o skia.zip \
-            https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Windows-Release-x64.zip
+            https://github.com/aseprite/skia/releases/download/m102-861e4743af/Skia-Windows-Release-x64.zip
           7z x skia.zip -oskia > /dev/null
           ls -l skia/out/Release-x64/skia.lib
 
