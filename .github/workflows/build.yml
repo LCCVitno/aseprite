@@ -1,53 +1,68 @@
 name: build
-on: [push, pull_request]
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
 jobs:
-  build:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-        build_type: [Release]
-        enable_ui: [on]
-        include:
-          - os: windows-latest
-            build_type: Release
-            enable_ui: on
+  windows-x64:
+    name: Windows x64 (Release)
+    runs-on: windows-latest
+    timeout-minutes: 120
     steps:
-    - uses: actions/checkout@v3
-      with:
-        submodules: 'recursive'
-    - name: ccache
-      uses: hendrikmuhs/ccache-action@v1
-      if: runner.os == 'Linux'
-      with:
-        key: ${{ matrix.os }}-${{ matrix.enable_ui }}
-    - uses: seanmiddleditch/gha-setup-ninja@master
-    - uses: ilammy/msvc-dev-cmd@v1
-      if: runner.os == 'Windows'
-    - name: Generating Makefiles
-      shell: bash
-      run: |
-        export enable_ccache=off
-        curl -L https://github.com/blueloveTH/aseprite/releases/download/v0.01/skia.zip --output skia.zip
-        curl -L https://github.com/blueloveTH/aseprite/releases/download/v0.01/libcrypto-1_1-x64.dll --output libcrypto-1_1-x64.dll
-        7z x skia.zip
-        cmake -S . -B build -G Ninja \
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-          -DENABLE_UI=${{ matrix.enable_ui }} \
-          -DENABLE_CCACHE=$enable_ccache \
-          -DLAF_BACKEND=skia \
-          -DSKIA_DIR=./skia \
-          -DSKIA_LIBRARY_DIR=./skia/out/Release-x64 \
-          -DSKIA_LIBRARY=./skia/out/Release-x64/skia.lib
-    - name: Compiling
-      shell: bash
-      run: |
-        cd build && ninja
-    - uses: actions/upload-artifact@v4
-      with:
-        name: aseprite
-        path: |
-          libcrypto-1_1-x64.dll
-          build/bin/data
-          build/bin/aseprite.exe
+      - name: Checkout source + submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup MSVC (cl.exe in PATH)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          vsversion: "2022"
+
+      - name: Setup Ninja
+        uses: aseprite/get-ninja@main
+
+      - name: Download prebuilt Skia (m124, matches this source)
+        shell: bash
+        run: |
+          set -e
+          curl -L --fail --retry 3 -o skia.zip \
+            https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Windows-Release-x64.zip
+          7z x skia.zip -oskia > /dev/null
+          ls -l skia/out/Release-x64/skia.lib
+
+      - name: Configure
+        shell: bash
+        run: |
+          set -e
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_CCACHE=off \
+            -DENABLE_TESTS=off \
+            -DENABLE_SCRIPTING=on \
+            -DLAF_BACKEND=skia \
+            -DSKIA_DIR="$PWD/skia" \
+            -DSKIA_LIBRARY_DIR="$PWD/skia/out/Release-x64"
+
+      - name: Build
+        shell: bash
+        run: |
+          set -e
+          cmake --build build
+
+      - name: Package
+        shell: bash
+        run: |
+          set -e
+          mkdir -p dist
+          cp build/bin/aseprite.exe dist/
+          cp -r build/bin/data dist/data
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aseprite-windows-x64
+          path: dist
+          if-no-files-found: error
